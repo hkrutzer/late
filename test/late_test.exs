@@ -221,6 +221,44 @@ defmodule LateTest do
     refute Process.alive?(pid)
   end
 
+  describe "option validation" do
+    test "requires a URL" do
+      assert_raise NimbleOptions.ValidationError, ~r/required :url option not found/, fn ->
+        Late.start_link(ConnectOnlyConnection, [], [])
+      end
+    end
+
+    test "requires a WebSocket URL" do
+      assert_raise NimbleOptions.ValidationError, ~r/URL scheme to be ws or wss/, fn ->
+        Late.start_link(ConnectOnlyConnection, [], url: "https://example.com/websocket")
+      end
+    end
+
+    test "requires a URL host" do
+      assert_raise NimbleOptions.ValidationError, ~r/URL to include a host/, fn ->
+        Late.start_link(ConnectOnlyConnection, [], url: "ws:/websocket")
+      end
+    end
+
+    test "rejects invalid option values" do
+      assert_raise NimbleOptions.ValidationError, fn ->
+        Late.start_link(ConnectOnlyConnection, [],
+          url: "ws://localhost/websocket",
+          connect_timeout: -1
+        )
+      end
+    end
+
+    test "rejects unknown options" do
+      assert_raise NimbleOptions.ValidationError, ~r/unknown options/, fn ->
+        Late.start_link(ConnectOnlyConnection, [],
+          url: "ws://localhost/websocket",
+          unknown: true
+        )
+      end
+    end
+  end
+
   describe "connection failures" do
     test "does not start when attempting to connect" do
       {:error, %Mint.TransportError{reason: :econnrefused}} =

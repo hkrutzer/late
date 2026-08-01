@@ -53,6 +53,7 @@ defmodule Late.MixProject do
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
       {:mint, "~> 1.5"},
       {:mint_web_socket, "~> 1.0"},
+      {:nimble_options, "~> 1.0"},
       {:websock_adapter, "~> 0.6", only: :test},
       {:excoveralls, "~> 0.18", only: :test}
     ]

@@ -149,31 +149,22 @@ defmodule Late do
       `:gen_statem.start_link/4`
   """
   def start_link(module, args, opts) do
+    opts = Late.Options.validate!(opts)
     {gen_statem_opts, opts} = Keyword.split(opts, [:hibernate_after, :debug, :spawn_opt])
     start_args = {module, args, opts}
 
-    case Keyword.fetch(opts, :name) do
-      :error ->
+    case Keyword.get(opts, :name) do
+      nil ->
         :gen_statem.start_link(__MODULE__, start_args, gen_statem_opts)
 
-      {:ok, atom} when is_atom(atom) ->
+      atom when is_atom(atom) ->
         :gen_statem.start_link({:local, atom}, __MODULE__, start_args, gen_statem_opts)
 
-      {:ok, {:global, _term} = tuple} ->
+      {:global, _term} = tuple ->
         :gen_statem.start_link(tuple, __MODULE__, start_args, gen_statem_opts)
 
-      {:ok, {:via, via_module, _term} = tuple} when is_atom(via_module) ->
+      {:via, _via_module, _term} = tuple ->
         :gen_statem.start_link(tuple, __MODULE__, start_args, gen_statem_opts)
-
-      {:ok, other} ->
-        raise ArgumentError, """
-        expected :name option to be one of the following:
-          * nil
-          * atom
-          * {:global, term}
-          * {:via, module, term}
-        Got: #{inspect(other)}
-        """
     end
   end
 
@@ -223,7 +214,7 @@ defmodule Late do
           )
 
         mint_websocket_opts = Keyword.get(opts, :websocket_opts, [])
-        uri = URI.parse(Keyword.get(opts, :url))
+        uri = URI.parse(Keyword.fetch!(opts, :url))
         headers = Keyword.get(opts, :headers, [])
 
         {http_scheme, ws_scheme} =
