@@ -76,7 +76,7 @@ defmodule SpeechmaticsConnection do
   @impl true
   def handle_disconnect(reason, state) do
     Logger.info("Disconnected!")
-    {:ok, state}
+    {:stop, state}
   end
 end
 

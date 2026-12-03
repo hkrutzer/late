@@ -49,7 +49,8 @@ defmodule Late do
     :request_ref,
     :resp_headers,
     :state,
-    close_received?: false
+    close_received?: false,
+    reconnect_attempt: 0
   ]
 
   ## Public API
@@ -86,9 +87,16 @@ defmodule Late do
   a `Mint.TransportError`. A frame from the server that cannot be decoded is
   reported with the decoding error.
 
+  Return `{:reconnect, state}` to reconnect after a delay; see "Reconnecting"
+  in `start_link/3`. Return `{:stop, state}` to stop the process with an exit
+  reason derived from `disconnect_reason`, or `{:stop, reason, state}` to stop
+  it with `reason`.
+
   Not invoked when the process stops because a callback returned `{:stop, ...}`.
+  When not implemented, the process stops.
   """
-  @callback handle_disconnect(disconnect_reason, state) :: {:ok, state}
+  @callback handle_disconnect(disconnect_reason, state) ::
+              {:reconnect, state} | {:stop, state} | {:stop, reason :: term(), state}
 
   @doc """
   Invoked when the server receives a call message sent by `Late.call/3`.
@@ -151,6 +159,8 @@ defmodule Late do
       "Connecting" below
     * `:connect_timeout` - timeout in milliseconds for connecting and receiving
       the upgrade response; defaults to `1000`
+    * `:reconnect_backoff` - delays between reconnect attempts, as `[min: ms, max: ms]`;
+      defaults to `[min: 1000, max: 30_000]`. See "Reconnecting" below
     * `:mint_opts` - options passed to `Mint.HTTP1.connect/4`
     * `:websocket_opts` - options passed to `Mint.WebSocket.upgrade/5`
     * `:name` - a local atom, `{:global, term}`, or `{:via, module, term}` name
@@ -170,6 +180,20 @@ defmodule Late do
   error as its exit reason. Use this when the process is started by a
   supervisor and a WebSocket server that is unreachable should not block or
   fail the supervisor's startup.
+
+  ## Reconnecting
+
+  When the connection is lost and `c:handle_disconnect/2` returns
+  `{:reconnect, state}`, the process waits and then connects again. The first
+  wait lasts between half of `:reconnect_backoff`'s `:min` and `:min`, each failed
+  attempt doubles it, up to `:max`. Failed attempts are logged as warnings
+  and retried. After reconnecting, `c:handle_connect/2` is invoked again.
+
+  While waiting, `c:handle_call/3` and `c:handle_info/2` are still invoked.
+  Frames they return in `{:reply, frames, state}` cannot be sent, so they are
+  dropped and a warning is logged. Keep track of whether the connection is up
+  in `c:handle_connect/2` and `c:handle_disconnect/2` to buffer or reject
+  messages yourself.
   """
   def start_link(module, args, opts) do
     opts = Late.Options.validate!(opts)
@@ -295,7 +319,8 @@ defmodule Late do
           websocket: websocket,
           resp_headers: resp_headers,
           request_ref: ref,
-          close_received?: close_frame?(initial_data)
+          close_received?: close_frame?(initial_data),
+          reconnect_attempt: 0
       }
 
       {:ok, state, [{:next_event, :internal, :maybe_handle_connect}] ++ initial_frames}
@@ -350,6 +375,31 @@ defmodule Late do
       {:ok, state, actions} -> {:next_state, :connected, state, actions}
       {:error, reason} -> {:stop, reason, state}
     end
+  end
+
+  def disconnected(:state_timeout, :reconnect, state) do
+    case connect(state) do
+      {:ok, state, actions} ->
+        {:next_state, :connected, state, actions}
+
+      {:error, reason} ->
+        Logger.warning("Reconnecting failed: #{inspect(reason)}, retrying")
+        state = %{state | reconnect_attempt: state.reconnect_attempt + 1}
+        {:keep_state, state, reconnect_timeout(state)}
+    end
+  end
+
+  # Frames from the lost connection that were still queued when it was lost.
+  def disconnected(:internal, {:handle_frame, _frame}, _state) do
+    :keep_state_and_data
+  end
+
+  def disconnected({:call, from}, msg, %{state: {mod, mod_state}} = state) do
+    handle(mod, :handle_call, [msg, from, mod_state], from, state)
+  end
+
+  def disconnected(:info, msg, %{state: {mod, mod_state}} = state) do
+    maybe_handle(mod, :handle_info, [msg, mod_state], state)
   end
 
   @doc false
@@ -435,6 +485,11 @@ defmodule Late do
     end
   end
 
+  defp send_frames(%{conn: nil} = state, _frames) do
+    Logger.warning("Dropping frames returned by a callback while disconnected")
+    {:ok, state}
+  end
+
   defp send_frames(state, frames) do
     Enum.reduce_while(frames, {:ok, state}, fn frame, {:ok, state} ->
       case send_frame(state, frame) do
@@ -463,19 +518,39 @@ defmodule Late do
         _other -> :close
       end
 
-    state = close_connection(state, close_frame)
+    state = %{close_connection(state, close_frame) | conn: nil}
     {mod, mod_state} = state.state
 
-    mod_state =
+    result =
       if function_exported?(mod, :handle_disconnect, 2) do
-        case mod.handle_disconnect(reason, mod_state) do
-          {:ok, mod_state} -> mod_state
-        end
+        mod.handle_disconnect(reason, mod_state)
       else
-        mod_state
+        {:stop, mod_state}
       end
 
-    {:stop, stop_reason(reason), %{state | state: {mod, mod_state}}}
+    case result do
+      {:stop, mod_state} ->
+        {:stop, stop_reason(reason), %{state | state: {mod, mod_state}}}
+
+      {:stop, stop_reason, mod_state} ->
+        {:stop, stop_reason, %{state | state: {mod, mod_state}}}
+
+      {:reconnect, mod_state} ->
+        state = %{state | state: {mod, mod_state}}
+        {:next_state, :disconnected, state, reconnect_timeout(state)}
+    end
+  end
+
+  defp reconnect_timeout(%{opts: opts, reconnect_attempt: reconnect_attempt}) do
+    reconnect_backoff = Keyword.get(opts, :reconnect_backoff, [])
+    backoff_min = Keyword.get(reconnect_backoff, :min, 1_000)
+    backoff_max = Keyword.get(reconnect_backoff, :max, 30_000)
+
+    # Exponential backoff with jitter. The delay is between half of the current
+    # step and the full step, where the step doubles with each failed attempt.
+    step = min(backoff_max, backoff_min * Integer.pow(2, min(reconnect_attempt, 16)))
+    half = div(step, 2)
+    {:state_timeout, half + :rand.uniform(step - half + 1) - 1, :reconnect}
   end
 
   defp stop_reason({:close, 1000, _reason}), do: :normal
@@ -496,7 +571,22 @@ defmodule Late do
       end
 
     {:ok, conn} = Mint.HTTP.close(state.conn)
+    flush_socket_messages(Mint.HTTP.get_socket(conn))
     %{state | conn: conn}
+  end
+
+  # A closed socket sends no more messages, but some may already be in the
+  # mailbox. Without this, they would reach `handle_info/2` after reconnecting.
+  defp flush_socket_messages(socket) do
+    receive do
+      {tag, ^socket, _data} when tag in [:tcp, :ssl, :tcp_error, :ssl_error] ->
+        flush_socket_messages(socket)
+
+      {tag, ^socket} when tag in [:tcp_closed, :ssl_closed] ->
+        flush_socket_messages(socket)
+    after
+      0 -> :ok
+    end
   end
 
   ## Helpers

@@ -39,7 +39,7 @@ defmodule TestConnection do
   @impl true
   def handle_disconnect(reason, state) do
     Logger.info("Disconnected! #{inspect(reason)}")
-    {:ok, state}
+    {:stop, state}
   end
 
   @impl true
