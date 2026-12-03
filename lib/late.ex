@@ -48,7 +48,8 @@ defmodule Late do
     :websocket,
     :request_ref,
     :resp_headers,
-    :state
+    :state,
+    close_received?: false
   ]
 
   ## Public API
@@ -293,7 +294,8 @@ defmodule Late do
         | conn: conn,
           websocket: websocket,
           resp_headers: resp_headers,
-          request_ref: ref
+          request_ref: ref,
+          close_received?: close_frame?(initial_data)
       }
 
       {:ok, state, [{:next_event, :internal, :maybe_handle_connect}] ++ initial_frames}
@@ -359,7 +361,10 @@ defmodule Late do
          {:ok, websocket, frames} <- Mint.WebSocket.decode(state.websocket, data) do
       # Send each frame as a new action
       actions = Enum.map(frames, &{:next_event, :internal, {:handle_frame, &1}})
-      {:keep_state, %{state | conn: conn, websocket: websocket}, actions}
+
+      close_received? = state.close_received? or close_frame?(frames)
+      state = %{state | conn: conn, websocket: websocket, close_received?: close_received?}
+      {:keep_state, state, actions}
     else
       # Handle decode errors
       {:error, websocket, reason} ->
@@ -439,8 +444,16 @@ defmodule Late do
     end)
   end
 
+  defp close_frame?(frames), do: Enum.any?(frames, &match?({:close, _code, _reason}, &1))
+
   defp after_send({:ok, state}), do: {:keep_state, state}
   defp after_send({:error, state, reason}), do: {:stop, reason, state}
+
+  # A server may shut down its side of the socket right after sending a close
+  # frame. The server would discard new replies.
+  defp after_send({:disconnected, %{close_received?: true} = state, _reason}),
+    do: {:keep_state, state}
+
   defp after_send({:disconnected, state, reason}), do: disconnect(reason, state)
 
   defp disconnect(reason, state) do

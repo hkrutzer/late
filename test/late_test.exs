@@ -52,6 +52,11 @@ defmodule LateTest do
       {:stop, state}
     end
 
+    def handle_in({:text, "reply after delay"}, state) do
+      Process.sleep(50)
+      {:reply, {:text, "late reply"}, state}
+    end
+
     @impl true
     def handle_info({:disconnect, :normal_close}, state),
       do: {:reply, {:text, "normal_close"}, state}
@@ -380,6 +385,30 @@ defmodule LateTest do
     end
   end
 
+  describe "server close" do
+    # The server sends a frame the client replies to, then a close frame, and
+    # then shuts down its side of the socket. A client's reply can't be written;
+    # the close frame should still be reported.
+    test "reports the close frame when replying to an earlier frame fails" do
+      text = "reply after delay"
+      frames = [<<0x81, byte_size(text)>>, text, <<0x88, 6, 1011::16, "Oops">>]
+      {server, port} = start_raw_websocket_server(frames)
+      on_exit(fn -> send(server, :stop) end)
+
+      Process.flag(:trap_exit, true)
+
+      {:ok, pid} =
+        Late.start_link(
+          TestConnection,
+          [test_pid: self()],
+          url: "ws://localhost:#{port}/websocket"
+        )
+
+      assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
+      assert_receive {:EXIT, ^pid, {:shutdown, {1011, "Oops"}}}
+    end
+  end
+
   describe "asynchronous connecting" do
     test "connects after starting" do
       {:ok, _pid} =
@@ -447,6 +476,57 @@ defmodule LateTest do
     end)
   end
 
+  # Accepts one WebSocket connection, waits for the client's first frame, then
+  # sends `frames` in a single write and shuts down the write side of the
+  # socket.
+  defp start_raw_websocket_server(frames) do
+    test_pid = self()
+
+    server =
+      spawn(fn ->
+        {:ok, listen_socket} =
+          :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+
+        {:ok, {_address, port}} = :inet.sockname(listen_socket)
+        send(test_pid, {:raw_websocket_server, self(), port})
+
+        {:ok, socket} = :gen_tcp.accept(listen_socket)
+        :ok = :gen_tcp.close(listen_socket)
+        {:ok, request} = recv_http_request(socket, "")
+
+        :ok =
+          :gen_tcp.send(socket, [
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Accept: ",
+            websocket_accept(websocket_key(request)),
+            "\r\n\r\n"
+          ])
+
+        {:ok, _client_frame} = :gen_tcp.recv(socket, 0, 1_000)
+        :ok = :gen_tcp.send(socket, frames)
+        :ok = :gen_tcp.shutdown(socket, :write)
+
+        receive do
+          :stop -> :ok
+        after
+          1_000 -> :ok
+        end
+
+        :gen_tcp.close(socket)
+      end)
+
+    receive do
+      {:raw_websocket_server, ^server, port} -> {server, port}
+    end
+  end
+
+  defp websocket_accept(websocket_key) do
+    :crypto.hash(:sha, websocket_key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    |> Base.encode64()
+  end
+
   defp start_split_upgrade_server do
     test_pid = self()
 
@@ -462,11 +542,7 @@ defmodule LateTest do
         :ok = :gen_tcp.close(listen_socket)
         {:ok, request} = recv_http_request(socket, "")
 
-        websocket_key = websocket_key(request)
-
-        websocket_accept =
-          :crypto.hash(:sha, websocket_key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-          |> Base.encode64()
+        websocket_accept = websocket_accept(websocket_key(request))
 
         :ok = :gen_tcp.send(socket, "HTTP/1.1 101 Switching Protocols\r\n")
         Process.sleep(100)
