@@ -11,6 +11,10 @@ defmodule Late.Options do
               type: {:list, {:tuple, [:string, :string]}},
               doc: "request headers sent during the WebSocket upgrade"
             ],
+            connect: [
+              type: {:in, [:sync, :async]},
+              doc: "whether start_link/3 waits for the connection to be established"
+            ],
             connect_timeout: [
               type: :non_neg_integer,
               doc: "timeout in milliseconds for the complete connection handshake"

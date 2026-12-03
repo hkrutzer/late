@@ -357,6 +357,59 @@ defmodule LateTest do
     end
   end
 
+  describe "asynchronous connecting" do
+    test "connects after starting" do
+      {:ok, _pid} =
+        Late.start_link(
+          TestConnection,
+          [test_pid: self()],
+          url: test_url(),
+          connect: :async
+        )
+
+      assert_receive {:handle_in, {:text, "Greetings!"}}
+      assert_receive {:server_msg, {:text, "hi"}}
+    end
+
+    test "handles calls made before the connection is established" do
+      {:ok, pid} =
+        Late.start_link(
+          TestConnection,
+          [test_pid: self()],
+          url: test_url(),
+          connect: :async
+        )
+
+      assert :ok = Late.call(pid, {:test_call, "early"})
+      assert_receive {:server_msg, {:text, "hi"}}
+      assert_receive {:server_msg, {:text, "early"}}
+    end
+
+    test "exits with the connection error when connecting fails" do
+      Process.flag(:trap_exit, true)
+
+      capture_log(fn ->
+        {:ok, pid} =
+          Late.start_link(
+            TestConnection,
+            [test_pid: self()],
+            url: "ws://localhost:25",
+            connect: :async
+          )
+
+        assert_receive {:EXIT, ^pid, %Mint.TransportError{reason: :econnrefused}}
+      end)
+    end
+  end
+
+  defp test_url do
+    client_pid = :erlang.term_to_binary(self()) |> Base.encode64()
+
+    URI.parse("ws://localhost:8888/websocket")
+    |> URI.append_query(URI.encode_query(%{test_pid: client_pid}))
+    |> URI.to_string()
+  end
+
   defp get_connection_state(pid) do
     case :sys.get_state(pid) do
       {:connected, state} -> state

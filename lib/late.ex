@@ -43,6 +43,7 @@ defmodule Late do
 
   @doc false
   defstruct [
+    :opts,
     :conn,
     :websocket,
     :request_ref,
@@ -140,6 +141,8 @@ defmodule Late do
 
     * `:url` - required WebSocket URL using the `ws` or `wss` scheme
     * `:headers` - request headers sent during the WebSocket upgrade
+    * `:connect` - `:sync` or `:async`; defaults to `:sync`. See
+      "Connecting" below
     * `:connect_timeout` - timeout in milliseconds for connecting and receiving
       the upgrade response; defaults to `1000`
     * `:mint_opts` - options passed to `Mint.HTTP1.connect/4`
@@ -147,6 +150,20 @@ defmodule Late do
     * `:name` - a local atom, `{:global, term}`, or `{:via, module, term}` name
     * `:hibernate_after`, `:debug`, and `:spawn_opt` - options passed to
       `:gen_statem.start_link/4`
+
+  ## Connecting
+
+  With `connect: :sync`, the connection is established before `start_link/3`
+  returns. If connecting fails, `start_link/3` returns `{:error, reason}` and
+  no process is left running.
+
+  With `connect: :async`, `start_link/3` returns `{:ok, pid}` as soon as the
+  callback module is initialized, and the process connects afterwards. Calls
+  and messages sent in the meantime are handled once the connection is
+  established. If connecting fails, the process exits with the connection
+  error as its exit reason. Use this when the process is started by a
+  supervisor and a WebSocket server that is unreachable should not block or
+  fail the supervisor's startup.
   """
   def start_link(module, args, opts) do
     opts = Late.Options.validate!(opts)
@@ -198,85 +215,104 @@ defmodule Late do
   def init({mod, args, opts}) do
     case mod.init(args) do
       {:ok, mod_state} ->
-        connect_timeout = Keyword.get(opts, :connect_timeout, 1000)
+        state = %__MODULE__{opts: opts, state: {mod, mod_state}}
 
-        mint_opts = Keyword.get(opts, :mint_opts, [])
-        mint_opts = Keyword.put(mint_opts, :mode, :passive)
-
-        mint_opts =
-          Keyword.update(
-            mint_opts,
-            :transport_opts,
-            [timeout: connect_timeout],
-            fn transport_opts ->
-              Keyword.put_new(transport_opts, :timeout, connect_timeout)
+        case Keyword.get(opts, :connect, :sync) do
+          :sync ->
+            case connect(state) do
+              {:ok, state, actions} -> {:ok, :connected, state, actions}
+              {:error, reason} -> {:error, reason}
             end
-          )
 
-        mint_websocket_opts = Keyword.get(opts, :websocket_opts, [])
-        uri = URI.parse(Keyword.fetch!(opts, :url))
-        headers = Keyword.get(opts, :headers, [])
-
-        {http_scheme, ws_scheme} =
-          case uri.scheme do
-            "ws" -> {:http, :ws}
-            "wss" -> {:https, :wss}
-          end
-
-        uri =
-          case uri.path do
-            nil -> Map.put(uri, :path, "/")
-            _ -> uri
-          end
-
-        path =
-          case uri.query do
-            nil -> uri.path
-            query -> uri.path <> "?" <> query
-          end
-
-        # `connect_timeout` is a budget for the whole handshake, so the deadline
-        # starts before connecting rather than being restarted per step.
-        deadline = System.monotonic_time(:millisecond) + connect_timeout
-
-        # TODO Make HTTP1 configurable
-        with {:ok, conn} <- Mint.HTTP1.connect(http_scheme, uri.host, uri.port, mint_opts),
-             {:ok, conn, ref} <-
-               Mint.WebSocket.upgrade(ws_scheme, conn, path, headers, mint_websocket_opts),
-             {:ok, conn, status, resp_headers, rest} <-
-               recv_upgrade_response(conn, ref, deadline),
-             {:ok, conn} <- Mint.HTTP.set_mode(conn, :active),
-             {:ok, conn, websocket} <- Mint.WebSocket.new(conn, ref, status, resp_headers),
-             # In some cases the data from recv might already contain
-             # the initial frames, so we decode those.
-             # To similate this happening, add a delay after Mint.WebSocket.upgrade
-             {:ok, websocket, initial_data} <- maybe_decode_initial_data(websocket, rest) do
-          initial_frames =
-            Enum.map(initial_data, &{:next_event, :internal, {:handle_frame, &1}})
-
-          state = %__MODULE__{
-            conn: conn,
-            websocket: websocket,
-            resp_headers: resp_headers,
-            request_ref: ref,
-            state: {mod, mod_state}
-          }
-
-          {:ok, :connected, state,
-           [{:next_event, :internal, :maybe_handle_connect}] ++ initial_frames}
-        else
-          {:error, reason} ->
-            {:error, reason}
-
-          {:error, conn, reason, _response} ->
-            # Mint.HTTP.recv error
-            Mint.HTTP.close(conn)
-            {:error, reason}
-
-          {:error, conn, reason} ->
-            Mint.HTTP.close(conn)
-            {:error, reason}
+          :async ->
+            # The internal event runs before any message in the mailbox, so
+            # calls and messages sent while connecting wait until the process
+            # is in the `connected` state.
+            {:ok, :disconnected, state, {:next_event, :internal, :connect}}
         end
+    end
+  end
+
+  # Opens the connection and performs the WebSocket upgrade. Returns the
+  # actions to run once the process is in the `connected` state.
+  defp connect(%__MODULE__{opts: opts} = state) do
+    connect_timeout = Keyword.get(opts, :connect_timeout, 1000)
+
+    mint_opts = Keyword.get(opts, :mint_opts, [])
+    mint_opts = Keyword.put(mint_opts, :mode, :passive)
+
+    mint_opts =
+      Keyword.update(
+        mint_opts,
+        :transport_opts,
+        [timeout: connect_timeout],
+        fn transport_opts ->
+          Keyword.put_new(transport_opts, :timeout, connect_timeout)
+        end
+      )
+
+    mint_websocket_opts = Keyword.get(opts, :websocket_opts, [])
+    uri = URI.parse(Keyword.fetch!(opts, :url))
+    headers = Keyword.get(opts, :headers, [])
+
+    {http_scheme, ws_scheme} =
+      case uri.scheme do
+        "ws" -> {:http, :ws}
+        "wss" -> {:https, :wss}
+      end
+
+    uri =
+      case uri.path do
+        nil -> Map.put(uri, :path, "/")
+        _ -> uri
+      end
+
+    path =
+      case uri.query do
+        nil -> uri.path
+        query -> uri.path <> "?" <> query
+      end
+
+    # `connect_timeout` is a budget for the whole handshake, so the deadline
+    # starts before connecting rather than being restarted per step.
+    deadline = System.monotonic_time(:millisecond) + connect_timeout
+
+    # TODO Make HTTP1 configurable
+    with {:ok, conn} <- Mint.HTTP1.connect(http_scheme, uri.host, uri.port, mint_opts),
+         {:ok, conn, ref} <-
+           Mint.WebSocket.upgrade(ws_scheme, conn, path, headers, mint_websocket_opts),
+         {:ok, conn, status, resp_headers, rest} <-
+           recv_upgrade_response(conn, ref, deadline),
+         {:ok, conn} <- Mint.HTTP.set_mode(conn, :active),
+         {:ok, conn, websocket} <- Mint.WebSocket.new(conn, ref, status, resp_headers),
+         # In some cases the data from recv might already contain
+         # the initial frames, so we decode those.
+         # To similate this happening, add a delay after Mint.WebSocket.upgrade
+         {:ok, websocket, initial_data} <- maybe_decode_initial_data(websocket, rest) do
+      initial_frames =
+        Enum.map(initial_data, &{:next_event, :internal, {:handle_frame, &1}})
+
+      state = %{
+        state
+        | conn: conn,
+          websocket: websocket,
+          resp_headers: resp_headers,
+          request_ref: ref
+      }
+
+      {:ok, state, [{:next_event, :internal, :maybe_handle_connect}] ++ initial_frames}
+    else
+      {:error, reason} ->
+        {:error, reason}
+
+      {:error, conn, reason, _response} ->
+        # Mint.HTTP.recv error
+        Mint.HTTP.close(conn)
+        {:error, reason}
+
+      {:error, conn, reason} ->
+        Mint.HTTP.close(conn)
+        {:error, reason}
     end
   end
 
@@ -310,6 +346,14 @@ defmodule Late do
   end
 
   ## State functions
+  @doc false
+  def disconnected(:internal, :connect, state) do
+    case connect(state) do
+      {:ok, state, actions} -> {:next_state, :connected, state, actions}
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
   @doc false
   def connected(:info, message, state)
       when Mint.HTTP.is_connection_message(state.conn, message) do
