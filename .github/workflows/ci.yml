@@ -20,15 +20,6 @@ jobs:
       matrix:
         include:
           - pair:
-              elixir: "1.16.3"
-              otp: "27.3"
-          - pair:
-              elixir: "1.17.3"
-              otp: "27.3"
-          - pair:
-              elixir: "1.18.2"
-              otp: "27.3"
-          - pair:
               elixir: "1.19-otp-28"
               otp: "28.3"
           - pair:
