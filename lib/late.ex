@@ -64,7 +64,8 @@ defmodule Late do
 
   @type disconnect_reason ::
           {:close, code :: non_neg_integer() | nil, reason :: binary() | nil}
-          | Mint.TransportError.t()
+          | Mint.Types.error()
+          | term()
 
   @doc """
   Initializes the connection module's callback state before connecting.
@@ -77,10 +78,14 @@ defmodule Late do
   @callback handle_connect(Mint.Types.headers(), state) :: call_result
 
   @doc """
-  Invoked after disconnecting.
+  Invoked after the connection is lost, once it has been closed.
 
-  A server close frame is reported as `{:close, code, reason}`. Transport
-  failures are reported as `Mint.TransportError` structs.
+  A server close frame is reported as `{:close, code, reason}`. A connection
+  that fails or cannot be written to is reported with the Mint error, such as
+  a `Mint.TransportError`. A frame from the server that cannot be decoded is
+  reported with the decoding error.
+
+  Not invoked when the process stops because a callback returned `{:stop, ...}`.
   """
   @callback handle_disconnect(disconnect_reason, state) :: {:ok, state}
 
@@ -195,16 +200,7 @@ defmodule Late do
   def terminate(_reason, _state_name, %__MODULE__{conn: nil}), do: :ok
 
   def terminate(_reason, _state_name, %__MODULE__{} = state) do
-    if Mint.HTTP.open?(state.conn) do
-      state =
-        case send_frame(state, :close) do
-          {:ok, state} -> state
-          {:error, state, _reason} -> state
-        end
-
-      _ = Mint.HTTP.close(state.conn)
-    end
-
+    _ = close_connection(state, :close)
     :ok
   end
 
@@ -367,26 +363,11 @@ defmodule Late do
     else
       # Handle decode errors
       {:error, websocket, reason} ->
-        {:stop, reason, %{state | websocket: websocket}}
+        disconnect(reason, %{state | websocket: websocket})
 
       # Handle stream errors
-      {:error, conn, %Mint.TransportError{reason: :closed} = reason, _responses} ->
-        {mod, mod_state} = state.state
-        state = %{state | conn: conn}
-
-        # TODO Add reconnect
-        if function_exported?(mod, :handle_disconnect, 2) do
-          case apply(mod, :handle_disconnect, [reason, mod_state]) do
-            {:ok, mod_state} ->
-              state = %{state | state: {mod, mod_state}}
-              {:stop, reason, state}
-          end
-        else
-          {:stop, reason, state}
-        end
-
       {:error, conn, reason, _responses} ->
-        {:stop, reason, %{state | conn: conn}}
+        disconnect(reason, %{state | conn: conn})
 
       :unknown ->
         :keep_state_and_data
@@ -402,10 +383,9 @@ defmodule Late do
   end
 
   def connected(:internal, {:handle_frame, {:ping, data}}, state) do
-    case send_frame(state, {:pong, data}) do
-      {:ok, state} -> {:keep_state, state}
-      {:error, state, reason} -> {:stop, reason, state}
-    end
+    state
+    |> send_frame({:pong, data})
+    |> after_send()
   end
 
   def connected(:internal, {:handle_frame, {:pong, _data}}, state) do
@@ -418,36 +398,12 @@ defmodule Late do
   end
 
   def connected(:internal, {:handle_frame, {:close, code, reason}}, state) do
-    {:keep_state, state, {:next_event, :internal, {:disconnect, code, reason}}}
+    disconnect({:close, code, reason}, state)
   end
 
   def connected(:internal, {:handle_frame, frame}, _state) do
     Logger.error("Received unknown websocket frame #{inspect(frame)}")
     :keep_state_and_data
-  end
-
-  def connected(:internal, {:disconnect, code, reason}, %{state: {mod, mod_state}} = state) do
-    stop_reason = if code == 1000, do: :normal, else: {:shutdown, {code, reason}}
-
-    state =
-      case send_frame(state, {:close, code, reason}) do
-        {:ok, state} -> state
-        {:error, state, _reason} -> state
-      end
-
-    {:ok, conn} = Mint.HTTP.close(state.conn)
-    state = %{state | conn: conn}
-
-    if function_exported?(mod, :handle_disconnect, 2) do
-      case apply(mod, :handle_disconnect, [{:close, code, reason}, mod_state]) do
-        # TODO Add reconnect
-        {:ok, mod_state} ->
-          state = %{state | state: {mod, mod_state}}
-          {:stop, stop_reason, state}
-      end
-    else
-      {:stop, stop_reason, state}
-    end
   end
 
   def connected({:call, from}, msg, %{state: {mod, mod_state}} = state) do
@@ -465,10 +421,12 @@ defmodule Late do
       {:ok, put_in(state.conn, conn)}
     else
       {:error, %Mint.WebSocket{} = websocket, reason} ->
+        # Frame cannot be encoded
         {:error, put_in(state.websocket, websocket), reason}
 
       {:error, conn, reason} ->
-        {:error, put_in(state.conn, conn), reason}
+        # Frame cannot be written
+        {:disconnected, put_in(state.conn, conn), reason}
     end
   end
 
@@ -476,9 +434,56 @@ defmodule Late do
     Enum.reduce_while(frames, {:ok, state}, fn frame, {:ok, state} ->
       case send_frame(state, frame) do
         {:ok, state} -> {:cont, {:ok, state}}
-        {:error, state, reason} -> {:halt, {:error, state, reason}}
+        error -> {:halt, error}
       end
     end)
+  end
+
+  defp after_send({:ok, state}), do: {:keep_state, state}
+  defp after_send({:error, state, reason}), do: {:stop, reason, state}
+  defp after_send({:disconnected, state, reason}), do: disconnect(reason, state)
+
+  defp disconnect(reason, state) do
+    close_frame =
+      case reason do
+        {:close, code, close_reason} -> {:close, code, close_reason}
+        _other -> :close
+      end
+
+    state = close_connection(state, close_frame)
+    {mod, mod_state} = state.state
+
+    mod_state =
+      if function_exported?(mod, :handle_disconnect, 2) do
+        case mod.handle_disconnect(reason, mod_state) do
+          {:ok, mod_state} -> mod_state
+        end
+      else
+        mod_state
+      end
+
+    {:stop, stop_reason(reason), %{state | state: {mod, mod_state}}}
+  end
+
+  defp stop_reason({:close, 1000, _reason}), do: :normal
+  defp stop_reason({:close, code, reason}), do: {:shutdown, {code, reason}}
+  defp stop_reason(reason), do: reason
+
+  # Sends `close_frame` if the socket is still open, then closes it. Errors are
+  # ignored because the connection is being discarded either way.
+  defp close_connection(state, close_frame) do
+    state =
+      if Mint.HTTP.open?(state.conn) do
+        case send_frame(state, close_frame) do
+          {:ok, state} -> state
+          {_error, state, _reason} -> state
+        end
+      else
+        state
+      end
+
+    {:ok, conn} = Mint.HTTP.close(state.conn)
+    %{state | conn: conn}
   end
 
   ## Helpers
@@ -499,10 +504,9 @@ defmodule Late do
       {:reply, reply, mod_state} ->
         state = %{state | state: {mod, mod_state}}
 
-        case send_frames(state, List.wrap(reply)) do
-          {:ok, state} -> {:keep_state, state}
-          {:error, state, reason} -> {:stop, reason, state}
-        end
+        state
+        |> send_frames(List.wrap(reply))
+        |> after_send()
 
       {:stop, mod_state} ->
         {:stop, :normal, %{state | state: {mod, mod_state}}}

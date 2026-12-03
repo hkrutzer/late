@@ -352,7 +352,30 @@ defmodule LateTest do
 
         send(pid, :trigger_send)
 
+        assert_receive {:handle_disconnect, %Mint.TransportError{reason: :closed}}
         assert_receive {:EXIT, ^pid, %Mint.TransportError{reason: :closed}}
+      end)
+    end
+
+    test "calls handle_disconnect and exits on a transport error" do
+      Process.flag(:trap_exit, true)
+
+      capture_log(fn ->
+        {:ok, pid} =
+          Late.start_link(
+            TestConnection,
+            [test_pid: self()],
+            url: test_url()
+          )
+
+        assert_receive {:server_msg, {:text, "hi"}}
+
+        state = get_connection_state(pid)
+        send(pid, {:tcp_error, state.conn.socket, :econnreset})
+
+        assert_receive {:handle_disconnect, %Mint.TransportError{reason: :econnreset}}
+        assert_receive {:EXIT, ^pid, %Mint.TransportError{reason: :econnreset}}
+        assert_receive {:server_terminate, _reason}
       end)
     end
   end
