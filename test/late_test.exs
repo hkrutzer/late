@@ -24,7 +24,11 @@ defmodule LateTest do
     @impl true
     def handle_disconnect(reason, state) do
       Process.send(state.test_pid, {:handle_disconnect, reason}, [])
-      {:ok, state}
+
+      case state do
+        %{stop_reason: stop_reason} -> {:stop, stop_reason, state}
+        _state -> {:stop, state}
+      end
     end
 
     @impl true
@@ -66,6 +70,37 @@ defmodule LateTest do
 
     def handle_info(message, state) do
       {:reply, [{:text, "message one"}, {:text, message}], state}
+    end
+  end
+
+  defmodule ReconnectingConnection do
+    @behaviour Late
+
+    @impl true
+    def init(test_pid), do: {:ok, test_pid}
+
+    @impl true
+    def handle_connect(_headers, test_pid) do
+      send(test_pid, {:connected, self()})
+      {:ok, test_pid}
+    end
+
+    @impl true
+    def handle_disconnect(reason, test_pid) do
+      send(test_pid, {:handle_disconnect, reason})
+      {:reconnect, test_pid}
+    end
+
+    @impl true
+    def handle_call({:send, text}, from, test_pid) do
+      Late.reply(from, :ok)
+      {:reply, {:text, text}, test_pid}
+    end
+
+    @impl true
+    def handle_info(message, test_pid) do
+      send(test_pid, {:handle_info, message})
+      {:ok, test_pid}
     end
   end
 
@@ -224,6 +259,23 @@ defmodule LateTest do
     assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
     assert_receive {:EXIT, ^pid, {:shutdown, {1011, "Oops"}}}
     refute Process.alive?(pid)
+  end
+
+  test "exits with the reason handle_disconnect returns in {:stop, reason, state}" do
+    Process.flag(:trap_exit, true)
+
+    capture_log(fn ->
+      {:ok, pid} =
+        Late.start_link(
+          TestConnection,
+          [test_pid: self(), stop_reason: :custom],
+          url: test_url()
+        )
+
+      TestConnection.server_disconnect(pid, :error_close)
+      assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
+      assert_receive {:EXIT, ^pid, :custom}
+    end)
   end
 
   describe "option validation" do
@@ -409,6 +461,127 @@ defmodule LateTest do
     end
   end
 
+  describe "reconnecting" do
+    test "reconnects when handle_disconnect returns :reconnect" do
+      {:ok, pid} =
+        Late.start_link(ReconnectingConnection, self(),
+          url: test_url(),
+          reconnect_backoff: [min: 0, max: 0]
+        )
+
+      assert_receive {:connected, ^pid}
+      :ok = Late.call(pid, {:send, "error_close"})
+
+      assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
+      assert_receive {:connected, ^pid}
+
+      :ok = Late.call(pid, {:send, "after reconnect"})
+      assert_receive {:server_msg, {:text, "after reconnect"}}
+    end
+
+    test "invokes callbacks while waiting and drops the frames they return" do
+      {:ok, pid} =
+        Late.start_link(ReconnectingConnection, self(),
+          url: test_url(),
+          reconnect_backoff: [min: 60_000, max: 60_000]
+        )
+
+      assert_receive {:connected, ^pid}
+      :ok = Late.call(pid, {:send, "error_close"})
+      assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
+
+      log =
+        capture_log(fn ->
+          assert :ok = Late.call(pid, {:send, "while disconnected"})
+          # The callback replies before the frames are dropped, so wait until
+          # the process has finished handling the call.
+          assert {:disconnected, _state} = :sys.get_state(pid)
+        end)
+
+      assert log =~ "Dropping frames returned by a callback while disconnected"
+
+      send(pid, :hello)
+      assert_receive {:handle_info, :hello}
+      refute_received {:server_msg, {:text, "while disconnected"}}
+    end
+
+    test "drops frames that arrived after the close frame" do
+      frames = [<<0x88, 6, 1011::16, "Oops">>, <<0x81, 5>>, "later"]
+      {server, port} = start_raw_websocket_server(frames)
+      on_exit(fn -> send(server, :stop) end)
+
+      {:ok, pid} =
+        Late.start_link(ReconnectingConnection, self(),
+          url: "ws://localhost:#{port}/websocket",
+          reconnect_backoff: [min: 60_000, max: 60_000]
+        )
+
+      assert_receive {:connected, ^pid}
+      # The server sends its frames after receiving one from the client.
+      :ok = Late.call(pid, {:send, "hi"})
+
+      assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
+      assert {:disconnected, _state} = :sys.get_state(pid)
+    end
+
+    test "discards messages from the old socket" do
+      {:ok, pid} =
+        Late.start_link(ReconnectingConnection, self(),
+          url: test_url(),
+          reconnect_backoff: [min: 60_000, max: 60_000]
+        )
+
+      assert_receive {:connected, ^pid}
+      {:connected, %{conn: %{socket: socket}}} = :sys.get_state(pid)
+
+      # Both arrive before the first is handled. After the error closes the
+      # connection, the second must not reach handle_info/2.
+      :ok = :sys.suspend(pid)
+      send(pid, {:tcp_error, socket, :econnreset})
+      send(pid, {:tcp, socket, <<0x81, 5, "stale">>})
+      :ok = :sys.resume(pid)
+
+      assert_receive {:handle_disconnect, %Mint.TransportError{reason: :econnreset}}
+      assert {:disconnected, _state} = :sys.get_state(pid)
+      refute_received {:handle_info, _message}
+    end
+
+    test "retries with backoff until the server is reachable again" do
+      url = test_url()
+
+      {:ok, pid} =
+        Late.start_link(ReconnectingConnection, self(),
+          url: url,
+          reconnect_backoff: [min: 10, max: 20]
+        )
+
+      assert_receive {:connected, ^pid}
+      set_url(pid, "ws://localhost:25")
+
+      log =
+        capture_log(fn ->
+          :ok = Late.call(pid, {:send, "error_close"})
+          assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
+
+          # Restore the URL once an attempt has failed.
+          Enum.find(1..100, fn _attempt ->
+            Process.sleep(5)
+
+            match?(
+              {:disconnected, %{reconnect_attempt: reconnect_attempt}} when reconnect_attempt > 0,
+              :sys.get_state(pid)
+            )
+          end)
+
+          set_url(pid, url)
+          assert_receive {:connected, ^pid}, 1_000
+        end)
+
+      assert log =~ "Reconnecting failed"
+      assert log =~ "econnrefused"
+    end
+  end
+
   describe "asynchronous connecting" do
     test "connects after starting" do
       {:ok, _pid} =
@@ -460,6 +633,12 @@ defmodule LateTest do
     URI.parse("ws://localhost:8888/websocket")
     |> URI.append_query(URI.encode_query(%{test_pid: client_pid}))
     |> URI.to_string()
+  end
+
+  defp set_url(pid, url) do
+    :sys.replace_state(pid, fn {state_name, state} ->
+      {state_name, %{state | opts: Keyword.put(state.opts, :url, url)}}
+    end)
   end
 
   defp get_connection_state(pid) do

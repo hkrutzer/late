@@ -19,6 +19,11 @@ defmodule Late.Options do
               type: :non_neg_integer,
               doc: "timeout in milliseconds for the complete connection handshake"
             ],
+            reconnect_backoff: [
+              type: :keyword_list,
+              keys: [min: [type: :non_neg_integer], max: [type: :non_neg_integer]],
+              doc: "minimum and maximum delay in milliseconds between reconnect attempts"
+            ],
             mint_opts: [
               type: :keyword_list,
               doc: "options passed to Mint.HTTP1.connect/4"
