@@ -362,6 +362,25 @@ defmodule LateTest do
         )
     end
 
+    test "waits for the upgrade after informational responses" do
+      for mint_opts <- [[], [optional_responses: [:status_reason]]] do
+        {server, port} =
+          start_split_upgrade_server(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"
+          )
+
+        on_exit(fn -> send(server, :stop) end)
+
+        assert {:ok, pid} =
+                 Late.start_link(ConnectOnlyConnection, [],
+                   url: "ws://localhost:#{port}/websocket",
+                   mint_opts: mint_opts
+                 )
+
+        :ok = :gen_statem.stop(pid)
+      end
+    end
+
     test "connects when Mint includes the optional status reason" do
       {server, port} = start_split_upgrade_server()
       on_exit(fn -> send(server, :stop) end)
@@ -815,7 +834,7 @@ defmodule LateTest do
     |> Base.encode64()
   end
 
-  defp start_split_upgrade_server do
+  defp start_split_upgrade_server(informational_responses \\ "") do
     test_pid = self()
 
     server =
@@ -831,6 +850,11 @@ defmodule LateTest do
         {:ok, request} = recv_http_request(socket, "")
 
         websocket_accept = websocket_accept(websocket_key(request))
+
+        if informational_responses != "" do
+          :ok = :gen_tcp.send(socket, informational_responses)
+          Process.sleep(20)
+        end
 
         :ok = :gen_tcp.send(socket, "HTTP/1.1 101 Switching Protocols\r\n")
         Process.sleep(100)
