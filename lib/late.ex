@@ -355,6 +355,16 @@ defmodule Late do
     recv_until_response(conn, ref, deadline, [])
   end
 
+  # Informational responses precede the final upgrade response and do not
+  # complete the request. A 101 is the upgrade itself, so keep that one.
+  defp recv_until_response(conn, ref, deadline, [
+         {:status, ref, status},
+         {:headers, ref, _headers} | rest
+       ])
+       when status in 100..199 and status != 101 do
+    recv_until_response(conn, ref, deadline, rest)
+  end
+
   defp recv_until_response(conn, ref, _deadline, [
          {:status, ref, status},
          {:headers, ref, resp_headers} | rest
