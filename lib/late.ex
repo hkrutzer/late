@@ -421,9 +421,11 @@ defmodule Late do
       state = %{state | conn: conn, websocket: websocket, close_received?: close_received?}
       {:keep_state, state, actions}
     else
-      # Handle decode errors
+      # Data that cannot be decoded at all fails the connection, like a frame
+      # that cannot be decoded.
       {:error, websocket, reason} ->
-        disconnect(reason, %{state | websocket: websocket})
+        state = %{state | websocket: websocket}
+        disconnect(reason, state, {:close, decode_error_close_code(reason), ""})
 
       # Handle stream errors
       {:error, conn, reason, _responses} ->
@@ -459,6 +461,12 @@ defmodule Late do
 
   def connected(:internal, {:handle_frame, {:close, code, reason}}, state) do
     disconnect({:close, code, reason}, state)
+  end
+
+  # Mint.WebSocket returns a frame it cannot decode as `{:error, reason}` among
+  # the other frames. RFC 6455 requires the client to fail the connection.
+  def connected(:internal, {:handle_frame, {:error, reason}}, state) do
+    disconnect(reason, state, {:close, decode_error_close_code(reason), ""})
   end
 
   def connected(:internal, {:handle_frame, frame}, _state) do
@@ -523,6 +531,10 @@ defmodule Late do
         _other -> :close
       end
 
+    disconnect(reason, state, close_frame)
+  end
+
+  defp disconnect(reason, state, close_frame) do
     state = %{close_connection(state, close_frame) | conn: nil}
     maybe_reconnect(reason, state)
   end
@@ -561,6 +573,11 @@ defmodule Late do
     half = div(step, 2)
     {:state_timeout, half + :rand.uniform(step - half + 1) - 1, :connect}
   end
+
+  # 1007 is for data that does not match the frame type, 1002 for any other
+  # protocol error.
+  defp decode_error_close_code({:invalid_utf8, _data}), do: 1007
+  defp decode_error_close_code(_reason), do: 1002
 
   defp stop_reason({:close, 1000, _reason}), do: :normal
   defp stop_reason({:close, code, reason}), do: {:shutdown, {code, reason}}

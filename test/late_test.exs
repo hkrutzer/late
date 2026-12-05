@@ -461,8 +461,7 @@ defmodule LateTest do
     test "reports the close frame when replying to an earlier frame fails" do
       text = "reply after delay"
       frames = [<<0x81, byte_size(text)>>, text, <<0x88, 6, 1011::16, "Oops">>]
-      {server, port} = start_raw_websocket_server(frames)
-      on_exit(fn -> send(server, :stop) end)
+      port = start_raw_websocket_server(frames)
 
       Process.flag(:trap_exit, true)
 
@@ -475,6 +474,56 @@ defmodule LateTest do
 
       assert_receive {:handle_disconnect, {:close, 1011, "Oops"}}
       assert_receive {:EXIT, ^pid, {:shutdown, {1011, "Oops"}}}
+    end
+  end
+
+  describe "invalid frames" do
+    @describetag capture_log: true
+
+    # The client sends "hi" when connected, after which the server sends the
+    # frames.
+    defp start_with_frames(frames, opts \\ []) do
+      port = start_raw_websocket_server(frames, [half_close: false] ++ opts)
+
+      Process.flag(:trap_exit, true)
+
+      {:ok, pid} =
+        Late.start_link(
+          TestConnection,
+          [test_pid: self()],
+          url: "ws://localhost:#{port}/websocket"
+        )
+
+      pid
+    end
+
+    test "fails the connection on a frame with a reserved opcode" do
+      pid = start_with_frames([<<0x83, 3>>, "bad"])
+
+      assert_receive {:handle_disconnect, {:unsupported_opcode, <<3::4>>}}
+      assert_receive {:EXIT, ^pid, {:unsupported_opcode, <<3::4>>}}
+
+      assert_receive {:raw_websocket_server_received, data}
+      assert client_close_code(data) == 1002
+    end
+
+    test "fails the connection on a text frame with invalid UTF-8" do
+      pid = start_with_frames([<<0x81, 2, 0xC3, 0x28>>])
+
+      assert_receive {:handle_disconnect, {:invalid_utf8, <<0xC3, 0x28>>}}
+      assert_receive {:EXIT, ^pid, {:invalid_utf8, <<0xC3, 0x28>>}}
+
+      assert_receive {:raw_websocket_server_received, data}
+      assert client_close_code(data) == 1007
+    end
+
+    # The client's "hi" can reach the server before the close frame, so this
+    # test does not check the close code.
+    test "fails the connection on an invalid frame sent with the upgrade response" do
+      pid = start_with_frames([<<0x83, 3>>, "bad"], with_upgrade: true)
+
+      assert_receive {:handle_disconnect, {:unsupported_opcode, <<3::4>>}}
+      assert_receive {:EXIT, ^pid, {:unsupported_opcode, <<3::4>>}}
     end
   end
 
@@ -524,8 +573,7 @@ defmodule LateTest do
 
     test "drops frames that arrived after the close frame" do
       frames = [<<0x88, 6, 1011::16, "Oops">>, <<0x81, 5>>, "later"]
-      {server, port} = start_raw_websocket_server(frames)
-      on_exit(fn -> send(server, :stop) end)
+      port = start_raw_websocket_server(frames)
 
       {:ok, pid} =
         Late.start_link(ReconnectingConnection, self(),
@@ -695,9 +743,14 @@ defmodule LateTest do
 
   # Accepts one WebSocket connection, waits for the client's first frame, then
   # sends `frames` in a single write and shuts down the write side of the
-  # socket.
-  defp start_raw_websocket_server(frames) do
+  # socket. Options: `with_upgrade: true` sends `frames` with the upgrade
+  # response, and `half_close: false` keeps the write side open, without which
+  # the client's last data can be lost. The client's next data after `frames`
+  # is sent to the test process.
+  defp start_raw_websocket_server(frames, opts \\ []) do
     test_pid = self()
+    with_upgrade? = Keyword.get(opts, :with_upgrade, false)
+    half_close? = Keyword.get(opts, :half_close, true)
 
     server =
       spawn(fn ->
@@ -718,26 +771,31 @@ defmodule LateTest do
             "Connection: Upgrade\r\n",
             "Sec-WebSocket-Accept: ",
             websocket_accept(websocket_key(request)),
-            "\r\n\r\n"
+            "\r\n\r\n",
+            if(with_upgrade?, do: frames, else: [])
           ])
 
-        {:ok, _client_frame} = :gen_tcp.recv(socket, 0, 1_000)
-        :ok = :gen_tcp.send(socket, frames)
-        :ok = :gen_tcp.shutdown(socket, :write)
-
-        receive do
-          :stop -> :ok
-        after
-          1_000 -> :ok
+        if not with_upgrade? do
+          {:ok, _client_frame} = :gen_tcp.recv(socket, 0, 1_000)
+          :ok = :gen_tcp.send(socket, frames)
         end
+
+        if half_close?, do: :ok = :gen_tcp.shutdown(socket, :write)
+
+        with {:ok, data} <- :gen_tcp.recv(socket, 0, 1_000),
+             do: send(test_pid, {:raw_websocket_server_received, data})
 
         :gen_tcp.close(socket)
       end)
 
     receive do
-      {:raw_websocket_server, ^server, port} -> {server, port}
+      {:raw_websocket_server, ^server, port} -> port
     end
   end
+
+  # The code of a masked close frame from the client with an empty reason.
+  defp client_close_code(<<0x88, 0x82, mask::16, _::16, masked_code::16>>),
+    do: Bitwise.bxor(masked_code, mask)
 
   defp websocket_accept(websocket_key) do
     :crypto.hash(:sha, websocket_key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
