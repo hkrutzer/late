@@ -317,7 +317,7 @@ defmodule Late do
          # In some cases the data from recv might already contain
          # the initial frames, so we decode those.
          # To similate this happening, add a delay after Mint.WebSocket.upgrade
-         {:ok, websocket, initial_data} <- maybe_decode_initial_data(websocket, rest) do
+         {:ok, websocket, initial_data} <- maybe_decode_initial_data(conn, websocket, rest) do
       initial_frames =
         Enum.map(initial_data, &{:next_event, :internal, {:handle_frame, &1}})
 
@@ -370,10 +370,14 @@ defmodule Late do
     end
   end
 
-  defp maybe_decode_initial_data(websocket, [{:done, _ref}]), do: {:ok, websocket, []}
+  defp maybe_decode_initial_data(_conn, websocket, [{:done, _ref}]), do: {:ok, websocket, []}
 
-  defp maybe_decode_initial_data(websocket, [{:data, ref, data}, {:done, ref}]) do
-    Mint.WebSocket.decode(websocket, data)
+  defp maybe_decode_initial_data(conn, websocket, [{:data, ref, data}, {:done, ref}]) do
+    case Mint.WebSocket.decode(websocket, data) do
+      {:ok, websocket, frames} -> {:ok, websocket, frames}
+      # Return the connection so that `connect/1` can close it.
+      {:error, _websocket, reason} -> {:error, conn, reason}
+    end
   end
 
   ## State functions
