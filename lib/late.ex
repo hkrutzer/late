@@ -366,6 +366,8 @@ defmodule Late do
     timeout = max(deadline - System.monotonic_time(:millisecond), 0)
 
     with {:ok, conn, more} <- Mint.HTTP.recv(conn, 0, timeout) do
+      # Optional status reasons are metadata, not part of the upgrade payload.
+      more = Enum.reject(more, &match?({:status_reason, ^ref, _reason}, &1))
       recv_until_response(conn, ref, deadline, responses ++ more)
     end
   end

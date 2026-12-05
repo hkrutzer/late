@@ -362,6 +362,19 @@ defmodule LateTest do
         )
     end
 
+    test "connects when Mint includes the optional status reason" do
+      {server, port} = start_split_upgrade_server()
+      on_exit(fn -> send(server, :stop) end)
+
+      assert {:ok, pid} =
+               Late.start_link(ConnectOnlyConnection, [],
+                 url: "ws://localhost:#{port}/websocket",
+                 mint_opts: [optional_responses: [:status_reason]]
+               )
+
+      :ok = :gen_statem.stop(pid)
+    end
+
     test "connects when the upgrade response is split across TCP messages" do
       {server, port} = start_split_upgrade_server()
       on_exit(fn -> send(server, :stop) end)
