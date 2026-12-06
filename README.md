@@ -77,6 +77,6 @@ end
 ## Installation
 
 ```elixir
-{:late, "~> 0.3.0"}
+{:late, "~> 0.4.0"}
 ```
 
